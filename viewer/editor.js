@@ -10,6 +10,14 @@ let scene, camera, renderer, controls, transformControl;
 let composer, bloomPass, floorReflector, gridHelper;
 let factoryMeshGroup, splatPointsGroup, placedAssetsGroup, floorHitPlane, highBayLightsGroup;
 
+// 2026-12-10 v6 통합: DWG D2503 기반 건물 파트 + AV5700/NHM5000 CNC
+let buildingPartGroups = {};   // key -> THREE.Group (Shell/Interior/Partitions/Ceilings)
+let buildingParts = [];        // [{key, label, group, meshCount}]
+let buildingMeshCount = 0;
+let roofMesh = null;           // SH_Roof_EST (지붕 토글용)
+let cncGroups = {};            // DNM5700 / NHM5000 -> THREE.Group
+let selectedBuilding = null;   // {kind, object, name} — 건물/CNC 선택 (TransformControls 미부착)
+
 let isWireframe = false;
 let isXRay = false; // 실내 뷰에서는 실제 벽체/라이너 패널 불투명 렌더링 기본값
 let isSplatVisible = false;
@@ -1031,7 +1039,7 @@ function init3D() {
 
   camera = new THREE.PerspectiveCamera(42, container.clientWidth / container.clientHeight, 60, 300000);
   camera.up.set(0, 0, 1);
-  camera.position.set(22000, -16000, 14500);
+  camera.position.set(60000, -28000, 24000);
 
   renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
   renderer.setSize(container.clientWidth, container.clientHeight);
@@ -1047,7 +1055,7 @@ function init3D() {
   scene.environment = buildIndustrialHDRIEnvironment(renderer);
 
   controls = new THREE.OrbitControls(camera, renderer.domElement);
-  controls.target.set(10500, 6800, 2200);
+  controls.target.set(30150, 15300, 2000);
   controls.enableDamping = true;
   controls.dampingFactor = 0.08;
   controls.maxPolarAngle = Math.PI / 2 - 0.01;
@@ -1356,6 +1364,12 @@ function spawnAssetInstance(assetId, customName = null, pos = [10000, 7000, 0], 
 }
 
 function selectAssetObject(obj) {
+  // 건물/CNC 메쉬가 들어오면 건물 선택 경로로 전환 (TransformControls 부착 금지 → 이동·삭제 불가)
+  if (obj && !(obj.userData && obj.userData.isEditableAsset)) {
+    selectBuildingObject(obj);
+    return;
+  }
+  selectedBuilding = null;
   selectedObject = obj;
   if (selectBoxHelper) {
     scene.remove(selectBoxHelper);
@@ -1625,7 +1639,43 @@ function updateOutlinerUI() {
   const list = document.getElementById('outliner-list');
   list.innerHTML = '';
   document.getElementById('placed-count-badge').innerText = `${placedObjects.length} EA`;
-  document.getElementById('val-body-count').innerText = `226 + ${placedObjects.length} EA`;
+  document.getElementById('val-body-count').innerText = `${buildingMeshCount} + ${placedObjects.length} EA`;
+
+  // 건물 파트 + CNC 행 (건물·CNC는 TransformControls 없이 선택만 가능)
+  const addBuildingRow = (obj, label, sub, isSelected) => {
+    const row = document.createElement('div');
+    row.className = 'outliner-item' + (isSelected ? ' selected' : '');
+    row.innerHTML = `
+      <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">
+        ${obj.visible ? '🟢' : '⚫'} <b>${label}</b> <span style="color:#8b949e; font-size:10px;">(${sub})</span>
+      </span>
+      <div class="outliner-actions">
+        <button class="icon-btn" title="표시/숨김">👁️</button>
+        <button class="icon-btn" title="포커스">🎯</button>
+      </div>
+    `;
+    row.onclick = (e) => {
+      if (e.target.tagName === 'BUTTON') return;
+      selectBuildingObject(obj);
+    };
+    const btns = row.querySelectorAll('.icon-btn');
+    btns[0].onclick = () => {
+      obj.visible = !obj.visible;
+      updateOutlinerUI();
+    };
+    btns[1].onclick = () => {
+      selectBuildingObject(obj);
+      focusBuildingObject(obj);
+    };
+    list.appendChild(row);
+  };
+  buildingParts.forEach(part => {
+    addBuildingRow(part.group, part.label, `${part.meshCount} meshes`, selectedBuilding && selectedBuilding.object === part.group);
+  });
+  Object.entries(cncGroups).forEach(([key, group]) => {
+    const sub = key === 'DNM5700' ? 'AV5700 · 도면 기반' : '사진 기반 · 위치 임시';
+    addBuildingRow(group, group.name, sub, selectedBuilding && selectedBuilding.object === group);
+  });
 
   placedObjects.forEach(obj => {
     const row = document.createElement('div');
@@ -1804,15 +1854,29 @@ function setupInteractions(container) {
     mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
     raycaster.setFromCamera(mouse, camera);
 
-    const hits = raycaster.intersectObjects(placedAssetsGroup.children, true);
+    const buildingTargets = [factoryMeshGroup, cncGroups.DNM5700, cncGroups.NHM5000].filter(Boolean);
+    const isVisibleChain = (o) => { let n = o; while (n) { if (!n.visible) return false; n = n.parent; } return true; };
+    const hits = raycaster.intersectObjects([...placedAssetsGroup.children, ...buildingTargets], true)
+      .filter(h => h.object.isMesh && isVisibleChain(h.object));
     if (hits.length > 0) {
       let curr = hits[0].object;
-      while (curr && curr.parent !== placedAssetsGroup) {
-        curr = curr.parent;
-      }
-      if (curr && curr.userData && curr.userData.isEditableAsset) {
-        selectAssetObject(curr);
+      // 최상위 선택 단위까지 거슬러 올라감
+      let top = curr;
+      while (top.parent && top.parent !== placedAssetsGroup && top.parent !== factoryMeshGroup && top.parent !== scene) top = top.parent;
+      if (top.parent === placedAssetsGroup) {
+        if (top.userData && top.userData.isEditableAsset) {
+          selectAssetObject(top);
+          return;
+        }
+      } else if (top.parent === factoryMeshGroup) {
+        // 건물 메쉬: 메쉬 단위 선택 (파트 그룹은 아웃라이너에서 선택)
+        selectBuildingObject(curr);
         return;
+      }
+      // CNC 그룹 내부 메쉬: 그룹 전체 선택
+      for (const g of Object.values(cncGroups)) {
+        let n = curr;
+        while (n) { if (n === g) { selectBuildingObject(g); return; } n = n.parent; }
       }
     }
   });
@@ -1903,173 +1967,264 @@ function updateWASDCameraMovement(dt) {
 }
 
 // ============================================================================
-// 11. 클린 건축 쉘(factory_precision.obj) 로드 — 실사 PBR 재질 & 바닥 SSR 적용
 // ============================================================================
-function loadPrecisionModel() {
-  const loader = new THREE.OBJLoader();
-  // GitHub Pages(정적, 서브경로)에서는 상대경로로, 로컬 서버에서는 /model.obj 라우트로
-  const onShellLoaded = (obj) => {
-    if (factoryMeshGroup) scene.remove(factoryMeshGroup);
-    factoryMeshGroup = obj;
+// 11. DWG D2503 기반 건물 로드 (v6 bake OBJ 쉘 + v4 내부벽체 + v5 GLB 칸막이/천장)
+//    + AV5700(도면 기반 TD230299) / NHM5000(사진 기반, 위치 임시) CNC 배치
+//    정본 판단 (2026-12-10): v6 bake OBJ는 같은 DWG 계보의 최신 쉘(UV 수정)이지만
+//    내부벽·칸막이·천장이 빠진 축소본이라, 빠진 요소는 v4 OBJ / v5 GLB로 보완한다.
+//    좌표: 뷰어 Z-up mm. bake OBJ는 cm Z-up(×10), v4 OBJ·GLB는 m Y-up(회전+×1000).
+// ============================================================================
+const SH_BUILDING_MATERIALS = {
+  SH_M_ConcreteFloor: { color: 0x8c8c87, roughness: 0.55, metalness: 0.05 },
+  SH_M_DoorMetal: { color: 0x73808c, roughness: 0.35, metalness: 0.70 },
+  SH_M_ExteriorWall: { color: 0xcccac4, roughness: 0.60, metalness: 0.05 },
+  SH_M_FloorLine_White: { color: 0xf2f2f2, roughness: 0.40, metalness: 0.0, emissive: 0x0a0a0a },
+  SH_M_FloorLine_Yellow: { color: 0xf2bf00, roughness: 0.40, metalness: 0.0, emissive: 0x201600 },
+  SH_M_Glass: { color: 0x99cce6, roughness: 0.10, metalness: 0.10, transparent: true, opacity: 0.35 },
+  SH_M_InteriorWall: { color: 0xe6e6e0, roughness: 0.60, metalness: 0.05 },
+  SH_M_L2Slab: { color: 0xadada8, roughness: 0.60, metalness: 0.05 },
+  SH_M_Opening_TypeUnknown: { color: 0xff8c1a, roughness: 0.50, metalness: 0.05, transparent: true, opacity: 0.35 },
+  SH_M_Partition4in_WeldingCNC: { color: 0xb8ccd6, roughness: 0.50, metalness: 0.05, transparent: true, opacity: 0.40 },
+  SH_M_Partition5in: { color: 0xd9ccb8, roughness: 0.60, metalness: 0.05 },
+  SH_M_Roof: { color: 0xb3b8bd, roughness: 0.55, metalness: 0.35 },
+  SH_M_Stair: { color: 0x808080, roughness: 0.60, metalness: 0.30 },
+  SH_M_SteelColumn: { color: 0x404d5c, roughness: 0.40, metalness: 0.70 }
+};
 
-    obj.traverse((child) => {
-      if (child.isMesh) {
-        child.castShadow = true;
-        child.receiveShadow = true;
-        const name = child.name || '';
-        meshesByName[name] = child;
-
-        // 모든 B-Rep 메쉬에 월드 스케일 기반 UV/UV2 자동 생성
-        const isFloor = name.includes('Floor_Slab');
-        ensureWorldBoxUVs(child.geometry, isFloor ? 2500 : 1800);
-
-        const isCladding = name.includes('Wall_South') || name.includes('Wall_North') || name.includes('Wall_East') || name.includes('Wall_West') || name.includes('Roof_Gable_Cladding');
-        const isDarkBrownSteel = name.includes('Col_') || name.includes('HBeam') || name.includes('Roof_Gable_Rafter') || name.includes('Roof_Purlin') || name.includes('Girt_') || name.includes('Mezzanine_Beam') || name.includes('Mezzanine_Post');
-
-        if (isDarkBrownSteel) {
-          child.material = new THREE.MeshPhysicalMaterial({
-            color: 0x432a23,
-            roughness: 0.34,
-            metalness: 0.78,
-            clearcoat: 0.25,
-            envMapIntensity: 0.85,
-            normalMap: pbrTextures.roughMetalNormal || null,
-            normalScale: new THREE.Vector2(0.25, 0.25)
-          });
-        } else if (isFloor) {
-          // 폴리싱 에폭시 콘크리트 바닥 (하단 Reflector 반사 투과 + 웨더링 Albedo/Roughness)
-          child.material = new THREE.MeshPhysicalMaterial({
-            color: 0x475569,
-            map: pbrTextures.epoxyFloorAlbedo || null,
-            roughnessMap: pbrTextures.epoxyFloorRoughness || null,
-            roughness: 0.28,
-            metalness: 0.06,
-            clearcoat: 0.85,
-            clearcoatRoughness: 0.16,
-            envMapIntensity: 0.45,
-            transparent: isFloorReflective,
-            opacity: isFloorReflective ? 0.86 : 1.0
-          });
-        } else if (name.includes('Joint_')) {
-          child.material = new THREE.MeshStandardMaterial({ color: 0x1e2530, roughness: 0.6, metalness: 0.2, envMapIntensity: 0.25 });
-        } else if (name.includes('SafetyLine_') || name.includes('Notice_Board_Yellow')) {
-          child.material = new THREE.MeshPhysicalMaterial({
-            color: 0xeab308,
-            roughness: 0.24,
-            metalness: 0.08,
-            clearcoat: 0.5,
-            envMapIntensity: 0.35,
-            emissive: 0x1f1600
-          });
-        } else if (name.includes('Floor_Stop_Decal_Red') || name.includes('Exit_Sign_') || name.includes('Fire_Extinguisher_') || name.includes('FirstAid_')) {
-          child.material = new THREE.MeshPhysicalMaterial({
-            color: 0xdc2626,
-            roughness: 0.25,
-            metalness: 0.2,
-            clearcoat: 0.5,
-            envMapIntensity: 0.35,
-            emissive: name.includes('Exit_Sign_') ? 0xdc2626 : 0x1a0303,
-            emissiveIntensity: name.includes('Exit_Sign_') ? 0.9 : 0.2
-          });
-        } else if (
-          name.includes('Stair_WhiteWall_') || name.includes('Mezz_Upper_Wall_') || name.includes('Restroom_Box_') ||
-          name.includes('Restroom_Toilet_White') || name.includes('Restroom_Sink_White') || name.includes('Office_Enclosed_Wall_') ||
-          name.includes('LinerPanel_') || name.includes('Exit_Door_') || name.includes('Door_Sectional_BottomWhite') || name.includes('Lounge_Table_WhiteTop')
-        ) {
-          child.material = new THREE.MeshPhysicalMaterial({
-            color: 0xdbe2ea,
-            roughness: 0.38,
-            metalness: 0.06,
-            clearcoat: 0.15,
-            envMapIntensity: 0.25,
-            normalMap: name.includes('LinerPanel_') ? pbrTextures.corrugatedNormal : null,
-            normalScale: new THREE.Vector2(0.22, 0.22)
-          });
-        } else if (name.includes('Stair_Black') || name.includes('Mezz_Joist_Black_') || name.includes('Door_Sectional_HoistMotor_Black') || name.includes('Entry_Floor_Mat_Dark')) {
-          child.material = new THREE.MeshPhysicalMaterial({ color: 0x18202c, roughness: 0.30, metalness: 0.72, clearcoat: 0.2, envMapIntensity: 0.65 });
-        } else if (name.includes('Lounge_Booth1_Orange') || name.includes('Lounge_Booth2_Orange')) {
-          child.material = new THREE.MeshPhysicalMaterial({ color: 0xd9460f, roughness: 0.42, metalness: 0.05, clearcoat: 0.25, envMapIntensity: 0.3 });
-        } else if (name.includes('Lounge_Booth1_GreyShell') || name.includes('Lounge_Booth2_GreyShell') || name.includes('Office_Cubicle_')) {
-          child.material = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.72, metalness: 0.05, envMapIntensity: 0.25 });
-        } else if (name.includes('Plywood_') || name.includes('Wood_Guardrail_')) {
-          child.material = new THREE.MeshPhysicalMaterial({
-            color: 0xc28e5c,
-            map: pbrTextures.woodAlbedo || null,
-            roughness: 0.42,
-            metalness: 0.05,
-            clearcoat: 0.3,
-            envMapIntensity: 0.3
-          });
-        } else if (name.includes('Office_Door_Brown')) {
-          child.material = new THREE.MeshPhysicalMaterial({
-            color: 0x6e4d36,
-            map: pbrTextures.woodAlbedo || null,
-            roughness: 0.38,
-            metalness: 0.1,
-            clearcoat: 0.35,
-            envMapIntensity: 0.3
-          });
-        } else if (name.includes('Cage_Mesh_') || name.includes('Cage_Gate_Door')) {
-          child.material = new THREE.MeshPhysicalMaterial({ color: 0x94a3b8, roughness: 0.22, metalness: 0.85, transparent: true, opacity: 0.32, envMapIntensity: 0.6 });
-        } else if (name.includes('Window_Frame_') || name.includes('Main_Glass_Entry_')) {
-          child.material = new THREE.MeshPhysicalMaterial({ color: 0x7dd3fc, roughness: 0.06, metalness: 0.2, clearcoat: 1.0, transparent: true, opacity: 0.42, envMapIntensity: 0.9 });
-        } else if (name.includes('Door_Rollup_') || name.includes('Door_Sectional_')) {
-          child.material = new THREE.MeshPhysicalMaterial({
-            color: 0xcbd5e1,
-            roughness: 0.28,
-            metalness: 0.78,
-            clearcoat: 0.25,
-            envMapIntensity: 0.65,
-            normalMap: pbrTextures.corrugatedNormal || null,
-            normalScale: new THREE.Vector2(0.28, 0.28)
-          });
-        } else if (name.includes('Shutter_Fan_') || name.includes('WallVent_')) {
-          child.material = new THREE.MeshPhysicalMaterial({ color: 0x334155, roughness: 0.28, metalness: 0.82, envMapIntensity: 0.65 });
-        } else if (name.includes('Ceiling_Gas_UnitHeater') || name.includes('WaterFountain_')) {
-          child.material = new THREE.MeshPhysicalMaterial({ color: 0xcbd5e1, roughness: 0.20, metalness: 0.90, envMapIntensity: 0.75 });
-        } else if (name.includes('HighBay_LED_')) {
-          child.material = new THREE.MeshStandardMaterial({
-            color: 0xffffff,
-            emissive: 0xbae6fd,
-            emissiveIntensity: 1.4,
-            roughness: 0.1,
-            metalness: 0.1
-          });
-        } else if (isCladding) {
-          child.material = new THREE.MeshPhysicalMaterial({
-            color: name.includes('Roof_Gable_Cladding') ? 0x334155 : 0x94a3b8,
-            roughness: 0.38,
-            metalness: 0.52,
-            envMapIntensity: 0.45,
-            normalMap: pbrTextures.corrugatedNormal || null,
-            normalScale: new THREE.Vector2(0.32, 0.32),
-            transparent: isXRay,
-            opacity: isXRay ? 0.15 : 1.0,
-            depthWrite: !isXRay
-          });
-        } else {
-          child.material = new THREE.MeshPhysicalMaterial({ color: 0x64748b, roughness: 0.34, metalness: 0.60, envMapIntensity: 0.45 });
-        }
-
-        // 미세 구조 심(Micro-Seam) 라인 (기본 0.16 투명도, CAD 외곽선 ON 시 0.7)
-        const edgesGeo = new THREE.EdgesGeometry(child.geometry, 24);
-        const edgeMat = new THREE.LineBasicMaterial({
-          color: 0x090d14,
-          transparent: true,
-          opacity: isCadEdgesVisible ? 0.7 : 0.16
-        });
-        const edgeLine = new THREE.LineSegments(edgesGeo, edgeMat);
-        edgeLine.userData.isCadEdge = true;
-        child.add(edgeLine);
-      }
+function shMaterialFor(mesh) {
+  const mtlName = (mesh.material && mesh.material.name) || '';
+  const spec = SH_BUILDING_MATERIALS[mtlName];
+  if (spec) {
+    return new THREE.MeshPhysicalMaterial({
+      color: spec.color, roughness: spec.roughness, metalness: spec.metalness,
+      transparent: !!spec.transparent, opacity: spec.opacity !== undefined ? spec.opacity : 1.0,
+      emissive: spec.emissive || 0x000000, envMapIntensity: 0.5, clearcoat: 0.1
     });
+  }
+  const name = mesh.name || '';
+  if (name.includes('FloorLine')) return new THREE.MeshPhysicalMaterial({ color: 0xf2f2f2, roughness: 0.4, metalness: 0.0 });
+  if (name.includes('Glass')) return new THREE.MeshPhysicalMaterial({ color: 0x99cce6, roughness: 0.1, metalness: 0.1, transparent: true, opacity: 0.35 });
+  if (name.includes('Roof')) return new THREE.MeshPhysicalMaterial({ color: 0xb3b8bd, roughness: 0.55, metalness: 0.35 });
+  if (name.includes('Column') || name.includes('Post')) return new THREE.MeshPhysicalMaterial({ color: 0x404d5c, roughness: 0.4, metalness: 0.7 });
+  return new THREE.MeshPhysicalMaterial({ color: 0xcfd4d6, roughness: 0.6, metalness: 0.1 });
+}
 
-    scene.add(obj);
+function addBuildingEdges(child) {
+  const edgesGeo = new THREE.EdgesGeometry(child.geometry, 24);
+  const edgeMat = new THREE.LineBasicMaterial({
+    color: 0x090d14,
+    transparent: true,
+    opacity: isCadEdgesVisible ? 0.7 : 0.16
+  });
+  const edgeLine = new THREE.LineSegments(edgesGeo, edgeMat);
+  edgeLine.userData.isCadEdge = true;
+  child.add(edgeLine);
+}
+
+function registerBuildingPart(key, label, group) {
+  let count = 0;
+  group.traverse((child) => {
+    if (child.isMesh) {
+      count++;
+      child.castShadow = true;
+      child.receiveShadow = true;
+      meshesByName[child.name] = child;
+      if (child.name === 'SH_Roof_EST') roofMesh = child;
+      addBuildingEdges(child);
+    }
+  });
+  group.name = 'BLDG_' + key;
+  buildingPartGroups[key] = group;
+  buildingParts.push({ key, label, group, meshCount: count });
+  buildingMeshCount += count;
+  factoryMeshGroup.add(group);
+}
+
+// 건물/CNC 선택: TransformControls를 붙이지 않는다 (건물·CNC는 고정, Undo 대상 아님).
+// 인스펙터 위치는 월드 바운딩박스 중심을 표시한다.
+function selectBuildingObject(obj) {
+  selectAssetObject(null);
+  let kind = 'mesh';
+  for (const p of buildingParts) if (p.group === obj) kind = 'part';
+  if (cncGroups.DNM5700 === obj || cncGroups.NHM5000 === obj) kind = 'cnc';
+  selectedBuilding = { kind, object: obj, name: obj.name };
+  transformControl.detach();
+  selectBoxHelper = new THREE.BoxHelper(obj, 0xf59e0b);
+  scene.add(selectBoxHelper);
+  document.getElementById('sel-obj-badge').innerText = obj.name;
+  const box = new THREE.Box3().setFromObject(obj);
+  const c = box.getCenter(new THREE.Vector3());
+  const s = box.getSize(new THREE.Vector3());
+  document.getElementById('inp-pos-x').value = Math.round(c.x);
+  document.getElementById('inp-pos-y').value = Math.round(c.y);
+  document.getElementById('inp-pos-z').value = Math.round(c.z);
+  document.getElementById('inp-rot-x').value = Math.round(THREE.MathUtils.radToDeg(obj.rotation.x));
+  document.getElementById('inp-rot-y').value = Math.round(THREE.MathUtils.radToDeg(obj.rotation.y));
+  document.getElementById('inp-rot-z').value = Math.round(THREE.MathUtils.radToDeg(obj.rotation.z));
+  document.getElementById('inp-scl-x').value = Number(obj.scale.x.toFixed(2));
+  document.getElementById('inp-scl-y').value = Number(obj.scale.y.toFixed(2));
+  document.getElementById('inp-scl-z').value = Number(obj.scale.z.toFixed(2));
+  document.getElementById('sel-bbox-dim').innerText = `${Math.round(s.x).toLocaleString()} × ${Math.round(s.y).toLocaleString()} × ${Math.round(s.z).toLocaleString()} mm`;
+  document.getElementById('val-selected-mass').innerText = '- kg';
+  updateOutlinerUI();
+}
+
+function focusBuildingObject(obj) {
+  const box = new THREE.Box3().setFromObject(obj);
+  const c = box.getCenter(new THREE.Vector3());
+  const s = box.getSize(new THREE.Vector3());
+  const d = Math.max(s.x, s.y, 4000);
+  controls.target.set(c.x, c.y, c.z);
+  camera.position.set(c.x + d * 0.55, c.y - d * 0.75, c.z + d * 0.55);
+  controls.update();
+  log(`[FOCUS] '${obj.name}' 포커스 이동`);
+}
+
+function toggleRoof() {
+  if (!roofMesh) { log('[BUILDING] 지붕 메쉬가 아직 로드되지 않았습니다.'); return; }
+  roofMesh.visible = !roofMesh.visible;
+  const btn = document.getElementById('btn-roof');
+  if (btn) btn.innerText = roofMesh.visible ? '🏠 지붕 표시' : '🏠 지붕 숨김';
+  log(roofMesh.visible ? '[BUILDING] 지붕 표시' : '[BUILDING] 지붕 숨김');
+}
+
+function loadPrecisionModel() {
+  if (factoryMeshGroup) scene.remove(factoryMeshGroup);
+  factoryMeshGroup = new THREE.Group();
+  factoryMeshGroup.name = 'SH_Building';
+  scene.add(factoryMeshGroup);
+  buildingPartGroups = {};
+  buildingParts = [];
+  buildingMeshCount = 0;
+  roofMesh = null;
+  cncGroups = {};
+
+  let pending = 6; // Shell, Interior, Partitions, Ceilings, DNM5700, NHM5000
+  const loadErrors = [];
+  const done = () => {
+    if (--pending === 0) finalizeBuilding(loadErrors);
+  };
+  const objLoader = new THREE.OBJLoader();
+  const gltfLoader = new THREE.GLTFLoader();
+
+  // 1) 건물 쉘: v6 bake OBJ (cm, Z-up) — 스케일 ×10
+  objLoader.load('models/building/SH_Factory_v5_bake.obj', (obj) => {
+    obj.traverse((child) => { if (child.isMesh) child.material = shMaterialFor(child); });
+    const g = new THREE.Group();
+    g.scale.set(10, 10, 10);
+    g.add(obj);
+    registerBuildingPart('Shell', '건물 쉘', g);
+    meshesByName['Floor_Slab'] = meshesByName['SH_L1_FloorSlab']; // 기존 바닥 반사 토글 호환
+    log('[BUILDING] 건물 쉘 로드 완료 (SH_Factory_v5_bake.obj, 25개 오브젝트)');
+    done();
+  }, undefined, () => {
+    log('[BUILDING] bake OBJ 로드 실패 — 구형 factory_precision.obj로 대체');
+    objLoader.load('factory_precision.obj', (obj) => {
+      obj.traverse((child) => {
+        if (child.isMesh) child.material = new THREE.MeshPhysicalMaterial({ color: 0x9aa5b1, roughness: 0.6, metalness: 0.2 });
+      });
+      registerBuildingPart('Shell', '건물 쉘(구형)', obj);
+      done();
+    }, undefined, () => { loadErrors.push('Shell'); done(); });
+  });
+
+  // 2) 내부 벽체: v4 SH_Factory.obj에서 추출한 4개 오브젝트 (m, Y-up)
+  objLoader.load('models/building/SH_Interior_v4.obj', (obj) => {
+    obj.traverse((child) => { if (child.isMesh) child.material = shMaterialFor(child); });
+    const g = new THREE.Group();
+    g.rotation.x = Math.PI / 2;
+    g.scale.set(1000, 1000, 1000);
+    g.add(obj);
+    registerBuildingPart('Interior', '내부 벽체', g);
+    log('[BUILDING] 내부 벽체 로드 완료 (SH_Interior_v4.obj, 4개 오브젝트)');
+    done();
+  }, undefined, () => { loadErrors.push('Interior'); done(); });
+
+  // 3-4) 칸막이 / 천장: v5 GLB (m, Y-up, 임베디드 PBR 재질 유지)
+  const loadGlbPart = (key, label, url) => {
+    gltfLoader.load(url, (gltf) => {
+      const g = new THREE.Group();
+      g.rotation.x = Math.PI / 2;
+      g.scale.set(1000, 1000, 1000);
+      g.add(gltf.scene);
+      registerBuildingPart(key, label, g);
+      log(`[BUILDING] ${label} 로드 완료 (${url})`);
+      done();
+    }, undefined, () => { loadErrors.push(key); done(); });
+  };
+  loadGlbPart('Partitions', '칸막이', 'models/building/SH_Partitions_WeldingCNC_Adjustable.glb');
+  loadGlbPart('Ceilings', '천장', 'models/building/SH_Ceilings_WeldingCNC_15ft_OPTIONAL.glb');
+
+  // 5-6) CNC: GLB (m, Y-up) → 뷰어 Z-up mm 변환 후 정면 서쪽(-90° about Z) 배치
+  const placeCnc = (key, name, url, pos, rotZDeg, temp) => {
+    gltfLoader.load(url, (gltf) => {
+      const inner = new THREE.Group();
+      inner.rotation.x = Math.PI / 2;
+      inner.scale.set(1000, 1000, 1000);
+      inner.add(gltf.scene);
+      const outer = new THREE.Group();
+      outer.name = name;
+      outer.position.set(pos[0], pos[1], pos[2]);
+      outer.rotation.z = THREE.MathUtils.degToRad(rotZDeg);
+      outer.add(inner);
+      outer.userData = { isCncModel: true, temp: !!temp, key };
+      outer.traverse((child) => {
+        if (child.isMesh) {
+          child.castShadow = true;
+          child.receiveShadow = true;
+          meshesByName[child.name] = child;
+        }
+      });
+      scene.add(outer);
+      cncGroups[key] = outer;
+      log(`[CNC] ${name} 배치 완료 @ (${pos[0]}, ${pos[1]}, ${pos[2]})${temp ? ' — 위치 임시' : ''}`);
+      done();
+    }, undefined, () => { loadErrors.push(key); done(); });
+  };
+  // AV5700(DNM5700): 스핀들 (57.712, 22.406) m, 정면 서쪽 — TD230299 도면 기반 (qa/cnc_placement.json)
+  placeCnc('DNM5700', 'DNM5700_AV5700', 'models/cnc/dnm5700/DNM5700_Assembly.glb', [57712, 22406, 0], -90, false);
+  // NHM5000: CNCROUTER 박스 중심 임시 배치, 정면 서쪽 — 사진 기반 치수, 설치 위치 미확정
+  placeCnc('NHM5000', 'NHM5000_TEMP', 'models/cnc/nhm5000/nhm5000.glb', [54275, 17803, 0], -90, true);
+
+  function finalizeBuilding(loadErrors) {
+    const roofBtn = document.getElementById('btn-roof');
+    if (roofBtn) roofBtn.innerText = (roofMesh && roofMesh.visible) ? '🏠 지붕 표시' : '🏠 지붕 숨김';
+    updateOutlinerUI();
     const urlView = new URLSearchParams(window.location.search).get('view');
     if (urlView) setView(urlView);
-    log('[CAD+PBR] 226개 B-Rep 건축 쉘에 실사 골강판 노멀맵, 에폭시 바닥 반사 및 H-빔 스틸 셰이더 적용 완료.');
-  };
-  loader.load('factory_precision.obj', onShellLoaded, undefined, () => loader.load('/model.obj', onShellLoaded));
+    log(`[BUILDING] 건물 ${buildingMeshCount}개 메쉬 + CNC ${Object.keys(cncGroups).length}대 로드 완료${loadErrors.length ? ' (실패: ' + loadErrors.join(', ') + ')' : ''}`);
+    window.__test = {
+      buildingParts: buildingParts.map(p => ({ key: p.key, label: p.label, meshCount: p.meshCount, group: p.group })),
+      get buildingMeshCount() { return buildingMeshCount; },
+      factoryMeshGroup,
+      get roofPartGroup() { return roofMesh; },
+      cncGroups,
+      loadErrors,
+      findMesh(name) { return meshesByName[name] || null; },
+      meshCenter(mesh) {
+        if (!mesh) return null;
+        const b = new THREE.Box3().setFromObject(mesh);
+        const c = b.getCenter(new THREE.Vector3());
+        return [c.x, c.y, c.z];
+      },
+      meshBox(mesh) {
+        if (!mesh) return null;
+        const b = new THREE.Box3().setFromObject(mesh);
+        return [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z];
+      },
+      project(x, y, z) {
+        const v = new THREE.Vector3(x, y, z).project(camera);
+        const r = renderer.domElement.getBoundingClientRect();
+        return [(v.x + 1) / 2 * r.width, (1 - v.y) / 2 * r.height];
+      },
+      canvasRect() {
+        const r = renderer.domElement.getBoundingClientRect();
+        return [r.width, r.height, r.left, r.top];
+      },
+      camera, renderer,
+      get selectedName() { return selectedBuilding ? selectedBuilding.name : (selectedObject ? selectedObject.name : null); }
+    };
+  }
 }
 
 // ============================================================================
@@ -2133,7 +2288,7 @@ function toggleXRay(forceVal = null) {
   }
   if (factoryMeshGroup) {
     factoryMeshGroup.traverse(child => {
-      if (child.isMesh && (child.name.includes('Wall_') || child.name.includes('Roof_Gable_Cladding'))) {
+      if (child.isMesh && (child.name.includes('Wall') || child.name.includes('Roof'))) {
         child.material.transparent = isXRay;
         child.material.opacity = isXRay ? 0.16 : 1.0;
         child.material.depthWrite = !isXRay;
@@ -2231,13 +2386,15 @@ function toggleGaussianSplats() {
 function setView(mode) {
   if (mode === 'iso') {
     toggleXRay(true); // 조감도에서만 외벽 투시
-    camera.position.set(25000, -18000, 16500);
-    controls.target.set(11000, 7500, 2500);
+    camera.position.set(60000, -28000, 24000);
+    controls.target.set(30150, 15300, 2000);
   } else {
     toggleXRay(false); // 실내 뷰에서는 불투명 실사 벽체
     if (mode === 'cnc_cell') {
-      camera.position.set(2400, 14600, 3200);
-      controls.target.set(8200, 10200, 950);
+      // CNC실은 북동쪽 45° 대각벽 안쪽에 있어, 북쪽 카메라는 대각벽에 가려진다.
+      // 서쪽 개방 홀에서 낮게 보고 두 CNC(남 NHM5000 / 북 AV5700)를 나란히 본다.
+      camera.position.set(40000, 20000, 2500);
+      controls.target.set(56500, 20000, 1200);
     } else if (mode === 'office') {
       camera.position.set(15700, 6500, 2500);
       controls.target.set(16200, 3150, 820);
