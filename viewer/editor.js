@@ -1673,7 +1673,7 @@ function updateOutlinerUI() {
     addBuildingRow(part.group, part.label, `${part.meshCount} meshes`, selectedBuilding && selectedBuilding.object === part.group);
   });
   Object.entries(cncGroups).forEach(([key, group]) => {
-    const sub = key === 'DNM5700' ? 'AV5700 · 도면 기반' : '사진 기반 · 위치 임시';
+    const sub = key === 'DNM5700' ? 'DNM5700 4G · UE R5' : '사진 기반 · 위치 임시';
     addBuildingRow(group, group.name, sub, selectedBuilding && selectedBuilding.object === group);
   });
 
