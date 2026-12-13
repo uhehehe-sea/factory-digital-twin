@@ -169,6 +169,10 @@
     body.sidebar-open #viewport-container {
       width: calc(100vw - var(--sidebar-w));
     }
+    @media (max-width: 768px) {
+      body.sidebar-open #viewport-container { width: 100vw; }
+      #right-sidebar { width: 100vw; }
+    }
     body.zen-mode #viewport-container {
       top: 0;
       width: 100vw !important;
