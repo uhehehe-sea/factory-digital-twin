@@ -1954,6 +1954,24 @@ function init3D() {
   placedAssetsGroup.name = 'Placed_Digital_Twin_Assets';
   scene.add(placedAssetsGroup);
 
+  // DNM5700 4G CNC (UE R5 GLB) 배치
+  try {
+    const gltfLoader = new THREE.GLTFLoader();
+    gltfLoader.load('models/cnc/dnm5700/DNM5700_Assembly.glb', (gltf) => {
+      const inner = new THREE.Group();
+      inner.rotation.x = Math.PI / 2;
+      inner.scale.set(1000, 1000, 1000);
+      inner.add(gltf.scene);
+      const outer = new THREE.Group();
+      outer.name = 'DNM5700_4G';
+      outer.position.set(57712, 22406, 0);
+      outer.rotation.z = THREE.MathUtils.degToRad(-90);
+      outer.add(inner);
+      scene.add(outer);
+      console.log('[CNC] DNM5700 4G 배치 완료');
+    }, undefined, (e) => console.warn('[CNC] DNM5700 로드 실패', e));
+  } catch (e) { console.warn('[CNC] GLTFLoader 없음', e); }
+
   raycaster = new THREE.Raycaster();
   mouse = new THREE.Vector2();
 
